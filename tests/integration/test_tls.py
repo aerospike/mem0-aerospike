@@ -2,11 +2,12 @@
 
 Run against the Enterprise Edition dev fixture (aerospike-server:dev, EE
 8.1.3.0 — the same vector-capable image the integration suite uses;
-linux/amd64, runs under emulation on arm64):
+linux/amd64, runs under emulation on arm64). One command generates
+certificates, starts the server, and provisions both fixture users
+(Docker Compose v5.1.3+):
 
-    sh docker/gen-tls-certs.sh
-    docker compose --profile tls up -d aerospike-tls
-    sh docker/provision-pki-user.sh
+    AEROSPIKE_TLS_UID=$(id -u) AEROSPIKE_TLS_GID=$(id -g) \
+      docker compose --profile tls run --rm tls-ready
     AEROSPIKE_TLS_CA=docker/tls-certs/ca.crt pytest -m tls
 
 The fixture enables `tls-authenticate-client any`, so every connection needs

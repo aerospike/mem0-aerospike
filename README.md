@@ -146,12 +146,28 @@ pytest                  # mock-based unit tests, no server needed
 pytest -m integration   # requires a running Aerospike server (localhost:3000)
 
 # Opt-in TLS suite — Enterprise dev fixture (aerospike-server:dev, amd64;
-# runs under emulation on arm64):
-sh docker/gen-tls-certs.sh
-docker compose --profile tls up -d aerospike-tls
-sh docker/provision-pki-user.sh
+# runs under emulation on arm64). One command generates certificates,
+# starts the server, and provisions both fixture users (Docker Compose
+# v5.1.3+):
+AEROSPIKE_TLS_UID=$(id -u) AEROSPIKE_TLS_GID=$(id -g) \
+  docker compose --profile tls run --rm tls-ready
 AEROSPIKE_TLS_CA=docker/tls-certs/ca.crt pytest -m tls
 ```
+
+Fixture certificates live 30 days under `docker/tls-certs/` (gitignored) and
+are reused across runs — fingerprints never change silently. If setup reports
+invalid or expired material, stop the stack and reset explicitly:
+
+```bash
+docker compose --profile tls down
+rm -rf docker/tls-certs        # user-initiated reset only
+# rerun the tls-ready command above
+```
+
+If setup reports a stale lock with no initializer running, remove only the
+lock: `rmdir docker/tls-certs/.init-lock`. Setup readiness verifies TLS
+authentication and user state only; the pytest suite performs the actual
+record write/read round-trip.
 
 ## License
 

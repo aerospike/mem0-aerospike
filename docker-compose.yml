@@ -1,18 +1,54 @@
 services:
-  # Opt-in TLS fixture for `pytest -m tls`. Uses the same vector-capable
-  # Enterprise dev image as the integration tests (linux/amd64 — runs under
-  # emulation on arm64). TLS listens on host port 4433.
+  # Opt-in TLS fixture for `pytest -m tls`. One command generates certificates,
+  # starts the vector-capable Enterprise dev image (linux/amd64 — runs under
+  # emulation on arm64), provisions the PKI and password users, and reports
+  # readiness. TLS listens on loopback port 4443.
   #
-  #   sh docker/gen-tls-certs.sh
-  #   docker compose --profile tls up -d aerospike-tls
-  #   sh docker/provision-pki-user.sh
+  #   AEROSPIKE_TLS_UID=$(id -u) AEROSPIKE_TLS_GID=$(id -g) \
+  #     docker compose --profile tls run --rm tls-ready
+  #   AEROSPIKE_TLS_CA=docker/tls-certs/ca.crt pytest -m tls
   #
+  tls-certs-init:
+    profiles: ["tls"]
+    image: &tools-image ${AEROSPIKE_TOOLS_IMAGE:-aerospike/aerospike-tools@sha256:90eda477fec8096b0c8a542143c6b9a7a4d4ceb0ac5d1b54c4a482cd94b69f67}
+    entrypoint: ["timeout", "120", "sh", "/scripts/gen-tls-certs.sh"]
+    environment:
+      AEROSPIKE_TLS_CERT_DIR: /certs
+      AEROSPIKE_TLS_UID: ${AEROSPIKE_TLS_UID:-1000}
+      AEROSPIKE_TLS_GID: ${AEROSPIKE_TLS_GID:-1000}
+    volumes:
+      - ./docker/gen-tls-certs.sh:/scripts/gen-tls-certs.sh:ro
+      - ${AEROSPIKE_TLS_CERT_DIR:-./docker/tls-certs}:/certs
+
   aerospike-tls:
     profiles: ["tls"]
     image: ${AEROSPIKE_TLS_IMAGE:-aerospike-server:dev}
+    depends_on:
+      tls-certs-init:
+        condition: service_completed_successfully
     ports:
-      - "${AEROSPIKE_TLS_PORT:-4443}:4333"
+      - "127.0.0.1:${AEROSPIKE_TLS_PORT:-4443}:4333"
     volumes:
       - ./docker/aerospike-tls.conf:/etc/aerospike/aerospike.conf:ro
-      - ./docker/tls-certs:/opt/aerospike/certs:ro
-    # No healthcheck: the dev image ships only `asd` (no asinfo/asadm).
+      - ${AEROSPIKE_TLS_CERT_DIR:-./docker/tls-certs}/server:/opt/aerospike/certs:ro
+    # No healthcheck: the dev image ships only `asd` (no asinfo/asadm), so
+    # tls-provision detects readiness with its own bounded TLS retry loop.
+
+  tls-provision:
+    profiles: ["tls"]
+    image: *tools-image
+    entrypoint: ["timeout", "240", "sh", "/scripts/provision-pki-user.sh"]
+    depends_on:
+      aerospike-tls:
+        condition: service_started
+    volumes:
+      - ./docker/provision-pki-user.sh:/scripts/provision-pki-user.sh:ro
+      - ${AEROSPIKE_TLS_CERT_DIR:-./docker/tls-certs}:/certs:ro
+
+  tls-ready:
+    profiles: ["tls"]
+    image: *tools-image
+    entrypoint: ["sh", "-c", "echo 'TLS authentication ready; run host pytest to verify record operations.'"]
+    depends_on:
+      tls-provision:
+        condition: service_completed_successfully
