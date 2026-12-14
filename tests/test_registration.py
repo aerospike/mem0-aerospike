@@ -71,3 +71,20 @@ def test_conflict_detection_factory_registry():
             mem0_aerospike.register_aerospike()
     finally:
         VectorStoreFactory.provider_to_class["aerospike"] = original
+
+
+def test_mem0_namespace_modules_are_the_package_modules():
+    from mem0_aerospike.configs.vector_stores import aerospike as pkg_config
+    from mem0_aerospike.vector_stores import aerospike as pkg_store
+
+    assert sys.modules["mem0.configs.vector_stores.aerospike"] is pkg_config
+    assert sys.modules["mem0.vector_stores.aerospike"] is pkg_store
+
+
+def test_public_tls_settings_instance_is_accepted_by_registered_config():
+    from mem0_aerospike import TlsSettings, create_memory_config
+
+    mc = create_memory_config(
+        {"hosts": [("localhost", 3000, "t")], "namespace": "test", "tls": TlsSettings(tls_name="t", ca_file="/tmp/ca.pem")}
+    )
+    assert mc.vector_store.config.tls.tls_name == "t"

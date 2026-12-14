@@ -1,7 +1,6 @@
 #!/bin/sh
 # Provisions users for the opt-in TLS fixture. Runs inside the Compose tls
-# profile against the aerospike-tls service address — the aerospike-server:dev
-# image ships only `asd`, so provisioning and health detection live here.
+# profile against the aerospike-tls service address.
 #
 # `tls-authenticate-client any` requires every connection to present a client
 # certificate signed by the fixture CA, including the admin bootstrap. The
@@ -48,9 +47,9 @@ asinfo_tls() {
     "$@" --value status
 }
 
-# The dev image has no healthcheck tooling, so the fixture's own health probe
-# is an authenticated admin connection over TLS. Bounded retries surface a
-# dead or unreachable server as a provisioning failure.
+# The aerospike-tls service defines no healthcheck, so the fixture's own health
+# probe is an authenticated admin connection over TLS. Bounded retries surface
+# a dead or unreachable server as a provisioning failure.
 attempt=0
 max_attempts="${AEROSPIKE_TLS_WAIT_ATTEMPTS:-90}"
 delay="${AEROSPIKE_TLS_WAIT_DELAY:-2}"

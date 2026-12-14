@@ -1,5 +1,6 @@
-"""Integration tests require a reachable Aerospike server."""
+"""Integration tests require the staged public SDK and a reachable Aerospike server."""
 
+import importlib.util
 import os
 import socket
 
@@ -17,6 +18,18 @@ def _server_reachable() -> bool:
         return False
 
 
-if not _server_reachable():
+def _staged_sdk_available() -> bool:
+    if importlib.util.find_spec("aerospike_native") is None:
+        return False
+    try:
+        import aerospike_sdk
+    except ImportError:
+        return False
+    return all(hasattr(aerospike_sdk, name) for name in ("BinDataType", "VectorDistanceMetric"))
+
+
+if not _staged_sdk_available() or not _server_reachable():
     collect_ignore_glob = ["*"]
-    pytestmark = pytest.mark.skip(reason=f"no Aerospike server at {HOST}:{PORT}")
+    pytestmark = pytest.mark.skip(
+        reason="integration tests require the public staged aerospike-sdk and Aerospike Server 8.2.1+"
+    )

@@ -29,14 +29,15 @@ package raises an `ImportError` instead of silently corrupting mem0ai state.
 
 ```bash
 pip install mem0ai
-pip install .            # or: pip install mem0-aerospike once published
+pip install 'aerospike-sdk>=1.1.0,<2.0.0'
+pip install .               # or: pip install mem0-aerospike once published
 ```
 
-Requirements: Python >= 3.11 (driven by the `aerospike-sdk` preview client).
+Requirements:
 
-> **Note:** `aerospike-sdk` 0.9.0a5 currently depends on `aerospike-async` via
-> a direct git URL, which blocks PyPI publication. Until that resolves,
-> install `aerospike-sdk` from source or a private index.
+- Python >= 3.11
+- `aerospike-sdk` >= 1.1.0 and < 2.0.0
+- Aerospike Server **8.2.1 or newer on every node** for vector bins and Top-K queries
 
 ## Usage
 
@@ -68,10 +69,21 @@ import mem0_aerospike  # noqa: F401  -- registers the provider
 from mem0 import Memory
 from mem0.configs.base import MemoryConfig
 
-m = Memory(config=MemoryConfig(
-    vector_store={"provider": "aerospike", "config": {...}}
-))
+m = Memory(config=MemoryConfig(vector_store={"provider": "aerospike", "config": {...}}))
 ```
+
+## Write semantics
+
+`insert()` uses full-record replacement. Inserting a memory ID that already
+exists succeeds and replaces the record: optional fields present in the older
+payload but omitted from the newer payload are removed rather than retained.
+
+`update()` treats a supplied payload as the complete desired payload: the
+`metadata` map is replaced as a whole and absent fixed payload fields are
+removed. Supplying `payload={}` therefore intentionally clears the payload bins.
+Omitting `payload` (`payload=None`) means no payload update: existing metadata
+and fixed payload fields are preserved. Omitting `vector` preserves the existing
+embedding; omitting both `vector` and `payload` is a no-op.
 
 ## Configuration
 
@@ -97,7 +109,7 @@ m = Memory(config=MemoryConfig(
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `ca_file` | `None` | CA certificate PEM file; omit to verify against the system trust store |
+| `ca_file` | `None` | CA certificate PEM file; omit to verify against public CA roots compiled into the SDK client |
 | `tls_name` | `None` | Cluster-wide TLS name; per-seed names in `hosts` take precedence |
 | `client_cert_file` | `None` | Client certificate PEM file for mTLS; paired with `client_key_file` |
 | `client_key_file` | `None` | Client private key PEM file for mTLS; paired with `client_cert_file` |
@@ -107,31 +119,33 @@ m = Memory(config=MemoryConfig(
 ## TLS and authentication
 
 TLS is opt-in: providing `tls` encrypts every cluster connection — there is
-no plaintext fallback. The `for_login_only` mode is intentionally not
-exposed: on this SDK build the connection cannot drop to cleartext after
-login, so TLS is all-or-nothing.
+no plaintext fallback. The staged SDK's `for_login_only` mode is intentionally
+not exposed by this provider, so TLS is all-or-nothing.
 
 ```python
 config = create_memory_config(
     vector_store={
         "hosts": [("db1", 4433, "node1-tls"), ("db2", 4433)],  # per-seed TLS names
         "tls": {
-            "ca_file": "/certs/ca.pem",          # omit for system trust store
-            "tls_name": "cluster-tls",           # fallback for unnamed seeds
+            "ca_file": "/certs/ca.pem",  # recommended for private/enterprise CAs
+            "tls_name": "cluster-tls",  # fallback for unnamed seeds
             "client_cert_file": "/certs/client.pem",  # mTLS
             "client_key_file": "/certs/client.key",
             "protocols": ["TLSv1.2"],
         },
-        "username": "app",     # internal auth, or:
+        "username": "app",  # internal auth, or:
         "password": "secret",
         # "auth_mode": "certificate",  # PKI: requires mTLS + tls_name per seed,
-                                       # forbids username/password
+        # forbids username/password
     },
 )
 ```
 
 Notes:
 
+- When `ca_file` is omitted, the staged SDK verifies against public CA roots
+  compiled into the client, not the OS/system trust store. Set `ca_file`
+  explicitly for private or enterprise CA deployments.
 - `username`/`password` without TLS is legal (SDK posture) but sends
   credentials in cleartext.
 - Every cluster node needs a TLS service and matching certificate identity —
@@ -143,12 +157,11 @@ Notes:
 
 ```bash
 pytest                  # mock-based unit tests, no server needed
-pytest -m integration   # requires a running Aerospike server (localhost:3000)
+pytest -m integration   # requires the public staged aerospike-sdk and Aerospike Server 8.2.1+ (localhost:3000)
 
-# Opt-in TLS suite — Enterprise dev fixture (aerospike-server:dev, amd64;
-# runs under emulation on arm64). One command generates certificates,
-# starts the server, and provisions both fixture users (Docker Compose
-# v5.1.3+):
+# Opt-in TLS suite — Enterprise 8.2.1 fixture. One command generates
+# certificates, starts the server, and provisions both fixture users
+# (Docker Compose v5.1.3+):
 AEROSPIKE_TLS_UID=$(id -u) AEROSPIKE_TLS_GID=$(id -g) \
   docker compose --profile tls run --rm tls-ready
 AEROSPIKE_TLS_CA=docker/tls-certs/ca.crt pytest -m tls

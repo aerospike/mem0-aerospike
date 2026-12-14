@@ -2,42 +2,37 @@
 
 mem0ai has no public vector-store plugin API: `VectorStoreConfig` hardcodes
 `mem0.configs.vector_stores.<provider>` and `VectorStoreFactory` hardcodes
-`mem0.vector_stores.<provider>`. This module installs the package's own
-source files into `sys.modules` under those exact names and registers
+`mem0.vector_stores.<provider>`. This module aliases the package's own
+modules into `sys.modules` under those exact names and registers
 "aerospike" in both provider registries. No mem0ai source files are modified.
 """
 
+import importlib
 import re
 import sys
-from importlib.machinery import SourceFileLoader
 from importlib.metadata import PackageNotFoundError, version
-from importlib.util import module_from_spec, spec_from_loader
-from pathlib import Path
-
-_PACKAGE_ROOT = Path(__file__).resolve().parent
 
 PROVIDER = "aerospike"
 CONFIG_MODULE_NAME = "mem0.configs.vector_stores.aerospike"
 STORE_MODULE_NAME = "mem0.vector_stores.aerospike"
+CONFIG_SOURCE_MODULE = "mem0_aerospike.configs.vector_stores.aerospike"
+STORE_SOURCE_MODULE = "mem0_aerospike.vector_stores.aerospike"
 CONFIG_CLASS_NAME = "AerospikeConfig"
 STORE_CLASS_PATH = "mem0.vector_stores.aerospike.AerospikeDB"
 
 
-def _install_module(module_name: str, path: Path):
-    """Execute `path` as `module_name` and bind it in sys.modules and on its parent."""
+def _install_module(module_name: str, source_module_name: str):
+    """Alias the already-importable `source_module_name` as `module_name` in sys.modules and on its parent.
+
+    Aliasing (instead of re-executing the file) keeps a single module object,
+    so classes such as `TlsSettings` are the same whichever name reaches them.
+    """
     existing = sys.modules.get(module_name)
     if existing is not None:
         return existing
 
-    loader = SourceFileLoader(module_name, str(path))
-    spec = spec_from_loader(module_name, loader)
-    module = module_from_spec(spec)
+    module = importlib.import_module(source_module_name)
     sys.modules[module_name] = module
-    try:
-        loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(module_name, None)
-        raise
 
     parent_name, _, attr = module_name.rpartition(".")
     if parent_name:
@@ -124,14 +119,8 @@ def register_aerospike():
 
     from mem0.utils.factory import VectorStoreFactory
 
-    _install_module(
-        CONFIG_MODULE_NAME,
-        _PACKAGE_ROOT / "configs" / "vector_stores" / "aerospike.py",
-    )
-    _install_module(
-        STORE_MODULE_NAME,
-        _PACKAGE_ROOT / "vector_stores" / "aerospike.py",
-    )
+    _install_module(CONFIG_MODULE_NAME, CONFIG_SOURCE_MODULE)
+    _install_module(STORE_MODULE_NAME, STORE_SOURCE_MODULE)
 
     _ensure_registration(
         _config_registry(),

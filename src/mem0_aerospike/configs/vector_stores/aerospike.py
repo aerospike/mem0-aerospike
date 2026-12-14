@@ -7,16 +7,16 @@ class TlsSettings(BaseModel):
     """Optional TLS settings for the Aerospike connection.
 
     Presence of this model enables TLS. `ca_file` may be omitted to verify
-    the server certificate against the system trust store. The SDK's TLS
-    builder does not support `for_login_only` on this build (it raises
-    `NotImplementedError`), so it is intentionally absent.
+    the server certificate against public CA roots compiled into the SDK
+    client. `for_login_only` is intentionally absent: this provider exposes
+    TLS as all-or-nothing rather than login-only encryption.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     ca_file: str | None = Field(
         None,
-        description="CA certificate PEM file; omit to verify against the system trust store",
+        description="CA certificate PEM file; omit to verify against public CA roots compiled into the SDK client",
     )
     tls_name: str | None = Field(
         None,

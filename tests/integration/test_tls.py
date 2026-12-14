@@ -1,8 +1,7 @@
 """Opt-in TLS integration tests.
 
-Run against the Enterprise Edition dev fixture (aerospike-server:dev, EE
-8.1.3.0 — the same vector-capable image the integration suite uses;
-linux/amd64, runs under emulation on arm64). One command generates
+Run against the Enterprise Edition 8.2.1 fixture — the same vector-capable
+server generation the integration suite uses. One command generates
 certificates, starts the server, and provisions both fixture users
 (Docker Compose v5.1.3+):
 
@@ -30,7 +29,7 @@ pytestmark = [
     pytest.mark.integration,
 ]
 
-from aerospike_async.exceptions import AerospikeError  # noqa: E402
+from aerospike_sdk.exceptions import AerospikeError  # noqa: E402
 
 import mem0_aerospike  # noqa: F401,E402  -- registers the provider
 from mem0_aerospike.configs.vector_stores.aerospike import TlsSettings  # noqa: E402
@@ -189,7 +188,7 @@ def test_unsupported_allowlist_values_raise_at_connect(field: str) -> None:
 
 
 def test_restrictive_protocol_allowlist_connects() -> None:
-    """protocols=['TLSv1.2'] still connects — the EE 8.1.3 server does not
+    """protocols=['TLSv1.2'] still connects — the EE server may not
     negotiate 1.3 (verified: 1.3-only fails with a ProtocolVersion alert),
     so a restrictive allowlist proves the field reaches the handshake."""
     _round_trip(_db(tls=_tls(tls_name=TLS_NAME, protocols=["TLSv1.2"])))

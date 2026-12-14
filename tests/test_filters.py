@@ -87,3 +87,24 @@ def test_special_characters_are_values_not_ael():
     # Must not raise and must produce an Exp tree, not an interpolated string.
     expr = compile_filters({"user_id": "u", "name": {"eq": "'; drop"}})
     assert isinstance(expr, Exp)
+
+
+def test_exclude_key_drops_top_level_scope_clause():
+    assert compile_filters({"user_id": "alice"}, exclude_key="user_id") is None
+
+
+def test_exclude_key_is_not_applied_inside_not():
+    assert compile_filters({"user_id": "alice", "$not": [{"user_id": "bob"}]}, exclude_key="user_id") is not None
+
+
+def test_exclude_key_is_not_applied_inside_or():
+    assert compile_filters({"user_id": "alice", "$or": [{"user_id": "bob"}]}, exclude_key="user_id") is not None
+
+
+def test_exclude_key_keeps_sibling_operators_on_scope_key():
+    assert compile_filters({"user_id": {"eq": "alice", "ne": "bob"}}, exclude_key="user_id") is not None
+    assert compile_filters({"user_id": {"eq": "alice", "in": ["alice"]}}, exclude_key="user_id") is not None
+
+
+def test_exclude_key_drops_lone_eq_on_scope_key():
+    assert compile_filters({"user_id": {"eq": "alice"}}, exclude_key="user_id") is None
