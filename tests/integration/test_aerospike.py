@@ -427,6 +427,20 @@ def test_update_without_vector_preserves_embedding(db):
     assert results[0].id == "preserve-id"
 
 
+def test_update_missing_id_raises_key_not_found_and_creates_nothing(db):
+    """update() on a missing id raises KEY_NOT_FOUND_ERROR and creates no record."""
+    cases = [
+        ("missing-vector-id", _sample_vector(), None),
+        ("missing-payload-id", None, _payload("missing_user")),
+        ("missing-both-id", _sample_vector(), _payload("missing_user")),
+    ]
+    for vector_id, vector, payload in cases:
+        with pytest.raises(AerospikeError) as excinfo:
+            db.update(vector_id, vector=vector, payload=payload)
+        assert excinfo.value.result_code == aerospike_sdk.ResultCode.KEY_NOT_FOUND_ERROR
+        assert db.get(vector_id) is None
+
+
 # 5. Size and record limits
 
 

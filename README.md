@@ -85,6 +85,10 @@ Omitting `payload` (`payload=None`) means no payload update: existing metadata
 and fixed payload fields are preserved. Omitting `vector` preserves the existing
 embedding; omitting both `vector` and `payload` is a no-op.
 
+`update()` requires an existing memory ID: calling it for an ID with no record
+raises `AerospikeError` (`KEY_NOT_FOUND_ERROR`) and does not create a record;
+use `insert()` to create records.
+
 ## Configuration
 
 `AerospikeConfig` fields (all validated by Pydantic v2, `extra="forbid"`):

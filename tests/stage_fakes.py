@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from aerospike_sdk import ResultCode
+from aerospike_sdk.exceptions import RecordNotFoundError
 
 UNSET = object()
 
@@ -86,6 +87,9 @@ class FakeWriteChain:
 
     def execute(self):
         self.execute_count += 1
+        for segment in self.segments:
+            if segment["op"] == "update" and segment["key"].value in self.session.missing_keys:
+                raise RecordNotFoundError("record not found", result_code=ResultCode.KEY_NOT_FOUND_ERROR)
         rows = self.rows_override if self.rows_override is not None else self.session.write_results
         if rows is None:
             rows = [FakeRecordResult(key=segment["key"]) for segment in self.segments]
@@ -164,6 +168,7 @@ class FakeSession:
         self.write_chains = []
         self.queries = []
         self.write_results = None
+        self.missing_keys = set()
         self.query_rows = []
         self.list_indexes = MagicMock(return_value=[])
         self.index = MagicMock()

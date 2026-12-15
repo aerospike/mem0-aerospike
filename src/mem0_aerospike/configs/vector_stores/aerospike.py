@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class TlsSettings(BaseModel):
@@ -106,6 +106,13 @@ class AerospikeConfig(BaseModel):
             "secondary index in create_col() (opt-in; default keeps unordered results)"
         ),
     )
+
+    @field_validator("collection_name")
+    @classmethod
+    def _validate_collection_name(cls, value):
+        if not value.strip():
+            raise ValueError("collection_name must not be empty or whitespace-only")
+        return value
 
     @model_validator(mode="after")
     def _validate_tls_and_auth(self):

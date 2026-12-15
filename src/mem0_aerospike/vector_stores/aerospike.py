@@ -42,6 +42,8 @@ from mem0_aerospike.models import MemoryResult
 
 logger = logging.getLogger(__name__)
 
+MAX_TOP_K = 1000
+
 
 def _check_scope_value(field: str, value):
     """Reject scope equality values the string secondary index cannot serve."""
@@ -95,6 +97,11 @@ class AerospikeDB(VectorStoreBase):
             order_list_results: Order ``list()`` results by ``created_at_ms``
                 descending and register a ``created_at_ms`` secondary index in
                 ``create_col()``. Off by default, keeping unordered results.
+
+        Raises:
+            RuntimeError: If the connected cluster does not support vector bins
+                and Top-K queries (every node must run Aerospike Server 8.2.1
+                or newer).
         """
         # Validate through AerospikeConfig so the direct-construction path gets
         # the same pairing/empty-string/certificate-mode guarantees as the
@@ -151,6 +158,20 @@ class AerospikeDB(VectorStoreBase):
         elif username is not None:
             definition.with_native_credentials(username, password)
         self._cluster = definition.connect()
+        missing = [
+            label
+            for label, supported in (
+                ("vector bins", self._cluster.supports_vector()),
+                ("Top-K queries", self._cluster.supports_query_top_k()),
+            )
+            if not supported
+        ]
+        if missing:
+            self.close()
+            raise RuntimeError(
+                f"Aerospike cluster does not support {' and '.join(missing)}; "
+                "every node must run Aerospike Server 8.2.1 or newer"
+            )
         logger.info("Connected to Aerospike namespace=%s set=%s", namespace, collection_name)
         # sendKey = true so memory_id can be recovered from secondary-index and
         # Top-K query results, which otherwise return only digests.
@@ -264,6 +285,14 @@ class AerospikeDB(VectorStoreBase):
                 f"vector has {len(vector)} dimensions; expected {self.embedding_model_dims} (embedding_model_dims)"
             )
 
+    def _clamp_top_k(self, top_k: int) -> int:
+        if top_k > MAX_TOP_K:
+            logger.warning(
+                "top_k=%d exceeds the Aerospike maximum of %d; clamping to %d", top_k, MAX_TOP_K, MAX_TOP_K
+            )
+            return MAX_TOP_K
+        return top_k
+
     def _check_size(self, payload: dict, vector=None):
         size = len(json.dumps(payload or {}, default=str).encode("utf-8"))
         if vector is not None:
@@ -310,7 +339,7 @@ class AerospikeDB(VectorStoreBase):
             raise AerospikeError(
                 f"batch insert failed for {len(failures)}/{len(results)} keys (first: {key_value!r}: {detail})",
                 result_code=first.result_code,
-                in_doubt=first.in_doubt,
+                in_doubt=any(row.in_doubt for row in failures),
             )
 
     def get(self, vector_id):
@@ -330,7 +359,8 @@ class AerospikeDB(VectorStoreBase):
         self.session.delete(key).execute()
 
     def update(self, vector_id, vector=None, payload=None):
-        """Update the vector and, when supplied, replace the full payload for an existing id."""
+        """Update the vector and, when supplied, replace the full payload for an existing id;
+        raises AerospikeError (KEY_NOT_FOUND_ERROR) if the id has no record."""
         if vector is None and payload is None:
             return
 
@@ -339,11 +369,11 @@ class AerospikeDB(VectorStoreBase):
             self._check_vector_dims(vector)
         if payload is None:
             self._check_size({}, vector)
-            write = self.session.upsert(key).put({EMBEDDING_BIN: Vector(vector)})
+            write = self.session.update(key).put({EMBEDDING_BIN: Vector(vector)})
         else:
             self._check_size(payload, vector)
             bins = self._payload_to_bins(payload, vector)
-            write = self.session.upsert(key).put(bins)
+            write = self.session.update(key).put(bins)
             for bin_name in FIXED_NON_EMBEDDING_PAYLOAD_BINS:
                 if bin_name not in bins:
                     write.remove_bin(bin_name)
@@ -397,7 +427,10 @@ class AerospikeDB(VectorStoreBase):
 
         When ``order_list_results`` is enabled and ``top_k`` is provided,
         results are ordered by ``created_at_ms`` descending; otherwise
-        ordering is unspecified and ``top_k`` is an unordered limit.
+        ordering is unspecified and ``top_k`` is an unordered limit. In
+        ordered mode ``top_k`` is capped at 1000 (the SDK maximum) with a
+        warning logged when clamped, so only the newest 1000 rows are
+        returned.
         """
         scope_field, scope_value = self._resolve_scope(filters)
         query = self.session.query(self.dataset)
@@ -409,7 +442,7 @@ class AerospikeDB(VectorStoreBase):
 
         query = query.bins(self._read_bin_names())
         if self.order_list_results and top_k:
-            query = query.order_by("created_at_ms", BinDataType.INTEGER, Order.DESC).top_k(top_k)
+            query = query.order_by("created_at_ms", BinDataType.INTEGER, Order.DESC).top_k(self._clamp_top_k(top_k))
         elif top_k:
             query = query.limit(top_k)
 
@@ -429,9 +462,11 @@ class AerospikeDB(VectorStoreBase):
         ``query`` is ignored; the search uses ``vectors`` and the Aerospike
         vector bin directly, matching the mem0 ``VectorStoreBase`` seam.
         Returns MemoryResults ordered by descending score, with ``score``
-        populated. Same scoping rules as ``list()``.
+        populated. Same scoping rules as ``list()``. ``top_k`` is capped at
+        1000 (the SDK maximum), with a warning logged when clamped.
         """
         self._check_vector_dims(vectors)
+        top_k = self._clamp_top_k(top_k)
         scope_field, scope_value = self._resolve_scope(filters)
         qbuilder = self.session.query(self.dataset)
         if scope_field is not None and scope_value is not None:

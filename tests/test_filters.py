@@ -3,7 +3,7 @@
 import pytest
 from aerospike_sdk import Exp
 
-from mem0_aerospike.filters import compile_filters
+from mem0_aerospike.filters import _epoch_ms_to_iso, _iso_to_epoch_ms, compile_filters
 
 
 def test_empty_filters_compile_to_none():
@@ -108,3 +108,31 @@ def test_exclude_key_keeps_sibling_operators_on_scope_key():
 
 def test_exclude_key_drops_lone_eq_on_scope_key():
     assert compile_filters({"user_id": {"eq": "alice"}}, exclude_key="user_id") is None
+
+
+# -- timestamp helpers ----------------------------------------------------------
+
+
+def test_iso_to_epoch_ms_is_millisecond_exact():
+    assert _iso_to_epoch_ms("1970-01-01T00:00:01.001+00:00") == 1001
+    assert _epoch_ms_to_iso(1001) == "1970-01-01T00:00:01.001+00:00"
+    assert _iso_to_epoch_ms("1970-01-01T00:00:01.001+00:00") > _iso_to_epoch_ms("1970-01-01T00:00:01.000+00:00")
+
+
+def test_iso_to_epoch_ms_round_trips_ms_exact_values():
+    for ms in [0, 1, 999, 1001, 1_748_772_000_123, *range(1_700_000_000_000, 1_700_000_000_000 + 5000)]:
+        assert _iso_to_epoch_ms(_epoch_ms_to_iso(ms)) == ms
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2025-06-01T10:00:00.5", 1748772000500),
+        ("2025-06-01T10:00:00.001+05:30", 1748752200001),
+        ("2025-06-01T10:00:00.999999+00:00", 1748772000999),
+        ("2025-06-01T10:00:00+00:00", 1748772000000),
+        ("1969-12-31T23:59:59.999+00:00", -1),
+    ],
+)
+def test_iso_to_epoch_ms_inputs(value, expected):
+    assert _iso_to_epoch_ms(value) == expected

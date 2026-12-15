@@ -28,6 +28,10 @@ services:
         condition: service_completed_successfully
     ports:
       - "127.0.0.1:${AEROSPIKE_TLS_PORT:-4443}:4333"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     volumes:
       - ./docker/aerospike-tls.conf:/etc/aerospike/aerospike.conf:ro
       - ${AEROSPIKE_TLS_CERT_DIR:-./docker/tls-certs}/server:/opt/aerospike/certs:ro

@@ -1,5 +1,6 @@
 """Unit tests for AerospikeDB with a staged fluent-session fake (no server)."""
 
+import logging
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -7,6 +8,7 @@ import pytest
 from aerospike_sdk import BinDataType, Order, ResultCode, Vector, VectorDistanceMetric
 from aerospike_sdk.exceptions import AerospikeError
 from aerospike_sdk.policy.behavior_settings import Mode, OpKind, OpShape
+from pydantic import ValidationError
 
 import mem0_aerospike  # noqa: F401  -- registers the provider
 import mem0_aerospike.vector_stores.aerospike as provider_module
@@ -58,6 +60,63 @@ def _row(db, vector_id, payload=None, score=None):
     if score is not None:
         bins["score"] = score
     return FakeRecordResult(key_value=vector_id, bins=bins)
+
+
+# -- constructor validation ---------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["", " ", "\t"])
+def test_empty_collection_name_rejected_before_connect(mocker, name):
+    cluster_definition = mocker.patch(
+        "mem0_aerospike.vector_stores.aerospike.ClusterDefinition",
+    )
+    with pytest.raises(ValidationError):
+        AerospikeDB(namespace="test", collection_name=name, embedding_model_dims=4)
+    cluster_definition.assert_not_called()
+
+
+def _stage_cluster(mocker, supports_vector, supports_query_top_k):
+    session = FakeSession()
+    cluster = MagicMock()
+    cluster.create_session.return_value = session
+    cluster.supports_vector.return_value = supports_vector
+    cluster.supports_query_top_k.return_value = supports_query_top_k
+    definition = MagicMock()
+    definition.connect.return_value = cluster
+    mocker.patch(
+        "mem0_aerospike.vector_stores.aerospike.ClusterDefinition",
+        return_value=definition,
+    )
+    return cluster
+
+
+@pytest.mark.parametrize(
+    ("supports_vector", "supports_query_top_k", "expected", "unexpected"),
+    [
+        (False, True, "vector bins", "Top-K queries"),
+        (True, False, "Top-K queries", "vector bins"),
+        (False, False, "vector bins and Top-K queries", None),
+    ],
+)
+def test_incompatible_cluster_rejected(mocker, caplog, supports_vector, supports_query_top_k, expected, unexpected):
+    cluster = _stage_cluster(mocker, supports_vector, supports_query_top_k)
+    with caplog.at_level(logging.INFO, logger="mem0_aerospike.vector_stores.aerospike"):
+        with pytest.raises(RuntimeError, match="8.2.1") as excinfo:
+            AerospikeDB(namespace="test", collection_name="unit_test", embedding_model_dims=4)
+
+    assert expected in str(excinfo.value)
+    if unexpected is not None:
+        assert unexpected not in str(excinfo.value)
+    cluster.close.assert_called_once()
+    cluster.create_session.assert_not_called()
+    assert "Connected to Aerospike" not in caplog.text
+
+
+def test_compatible_cluster_connects_and_logs(mocker, caplog):
+    _stage_cluster(mocker, True, True)
+    with caplog.at_level(logging.INFO, logger="mem0_aerospike.vector_stores.aerospike"):
+        AerospikeDB(namespace="test", collection_name="unit_test", embedding_model_dims=4)
+    assert "Connected to Aerospike" in caplog.text
 
 
 # -- payload <-> bins ---------------------------------------------------------
@@ -163,6 +222,31 @@ def test_insert_raises_on_row_level_batch_failure(db):
         db.insert(vectors=[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], payloads=[_payload(), _payload()], ids=["good-id", "bad-id"])
 
 
+@pytest.mark.parametrize(
+    ("specs", "expected"),
+    [
+        ([False, True], True),
+        ([True, False], True),
+        ([False, False], False),
+        ([None, False, True], True),
+        ([None, True, None], True),
+        ([True], True),
+        ([False], False),
+    ],
+)
+def test_insert_batch_failure_in_doubt_reflects_any_failed_row(db, specs, expected):
+    db.session.write_results = [
+        FakeRecordResult(key_value=f"id{i}")
+        if spec is None
+        else FakeRecordResult(key_value=f"id{i}", result_code=ResultCode.TIMEOUT, in_doubt=spec)
+        for i, spec in enumerate(specs)
+    ]
+    vectors = [[1.0, 0.0, 0.0, 0.0]] * len(specs)
+    with pytest.raises(AerospikeError, match="batch insert failed") as excinfo:
+        db.insert(vectors=vectors, payloads=[_payload()] * len(specs), ids=[f"id{i}" for i in range(len(specs))])
+    assert excinfo.value.in_doubt is expected
+
+
 def test_insert_oversized_record_raises(db):
     with pytest.raises(ValueError, match="max_record_bytes"):
         db.insert(vectors=[[1.0, 0.0, 0.0, 0.0]], payloads=[_payload(data="x" * 2_000_000)], ids=["big"])
@@ -202,13 +286,13 @@ def test_delete_executes(db):
     db.session.delete.return_value.execute.assert_called_once()
 
 
-def test_update_executes_create_if_absent_upsert_with_never_expire(db):
+def test_update_executes_update_only_write_with_never_expire(db):
     db.update("id-1", vector=[1.0, 0.0, 0.0, 0.0], payload=_payload(data="new"))
 
     chain = db.session.write_chains[-1]
     segment = chain.segments[0]
     assert chain.execute_count == 1
-    assert segment["op"] == "upsert"
+    assert segment["op"] == "update"
     assert segment["never_expire"] is True
     assert "embedding" in segment["bins"]
 
@@ -219,10 +303,29 @@ def test_vector_only_update_does_not_replace_or_remove_payload_bins(db):
     chain = db.session.write_chains[-1]
     segment = chain.segments[0]
     assert chain.execute_count == 1
-    assert segment["op"] == "upsert"
+    assert segment["op"] == "update"
     assert segment["never_expire"] is True
     assert set(segment["bins"]) == {"embedding"}
     assert segment["removed_bins"] == []
+
+
+@pytest.mark.parametrize(
+    ("vector", "payload"),
+    [
+        ([1.0, 0.0, 0.0, 0.0], None),
+        (None, _payload()),
+        ([1.0, 0.0, 0.0, 0.0], _payload()),
+    ],
+)
+def test_update_missing_id_raises_key_not_found(db, vector, payload):
+    db.session.missing_keys.add("id-1")
+    with pytest.raises(AerospikeError) as excinfo:
+        db.update("id-1", vector=vector, payload=payload)
+
+    assert excinfo.value.result_code == ResultCode.KEY_NOT_FOUND_ERROR
+    chain = db.session.write_chains[-1]
+    assert chain.execute_count == 1
+    assert all(segment["op"] != "upsert" for segment in chain.segments)
 
 
 def test_update_without_vector_or_payload_is_noop(db):
@@ -438,6 +541,45 @@ def test_list_order_flag_is_noop_without_top_k(db):
     assert query.limit_calls == []
 
 
+@pytest.mark.parametrize("top_k", [1004, 10000])
+def test_list_ordered_clamps_top_k_above_sdk_maximum(db, caplog, top_k):
+    db.order_list_results = True
+    db.session.query_rows = []
+    with caplog.at_level(logging.WARNING, logger="mem0_aerospike.vector_stores.aerospike"):
+        db.list(top_k=top_k)
+
+    query = db.session.queries[-1]
+    assert query.top_k_calls == [1000]
+    assert query.limit_calls == []
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert str(top_k) in warnings[0].getMessage()
+    assert "1000" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize("top_k", [60, 1000])
+def test_list_ordered_passes_top_k_through_without_warning(db, caplog, top_k):
+    db.order_list_results = True
+    db.session.query_rows = []
+    with caplog.at_level(logging.WARNING, logger="mem0_aerospike.vector_stores.aerospike"):
+        db.list(top_k=top_k)
+
+    query = db.session.queries[-1]
+    assert query.top_k_calls == [top_k]
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+
+def test_list_unordered_limit_not_clamped(db, caplog):
+    db.session.query_rows = []
+    with caplog.at_level(logging.WARNING, logger="mem0_aerospike.vector_stores.aerospike"):
+        db.list(top_k=10000)
+
+    query = db.session.queries[-1]
+    assert query.limit_calls == [10000]
+    assert query.top_k_calls == []
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+
 def test_create_col_creates_ordering_index_when_enabled(db):
     db.session.index.reset_mock()
     db.order_list_results = True
@@ -485,6 +627,27 @@ def test_search_clamps_negative_scores_to_zero(db):
     db.session.query_rows = [_row(db, "hit", score=-0.2)]
     results = db.search("ignored", vectors=[1.0, 0.0, 0.0, 0.0], top_k=5, filters={"user_id": "u1"})
     assert results[0].score == 0.0
+
+
+@pytest.mark.parametrize("top_k", [1004, 10000])
+def test_search_clamps_top_k_above_sdk_maximum(db, caplog, top_k):
+    db.session.query_rows = [_row(db, "hit", score=0.5)]
+    with caplog.at_level(logging.WARNING, logger="mem0_aerospike.vector_stores.aerospike"):
+        db.search("ignored", vectors=[1.0, 0.0, 0.0, 0.0], top_k=top_k, filters={"user_id": "u1"})
+    assert db.session.queries[-1].top_k_calls == [1000]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert str(top_k) in warnings[0].getMessage()
+    assert "1000" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize("top_k", [60, 1000])
+def test_search_passes_top_k_through_without_warning(db, caplog, top_k):
+    db.session.query_rows = [_row(db, "hit", score=0.5)]
+    with caplog.at_level(logging.WARNING, logger="mem0_aerospike.vector_stores.aerospike"):
+        db.search("ignored", vectors=[1.0, 0.0, 0.0, 0.0], top_k=top_k, filters={"user_id": "u1"})
+    assert db.session.queries[-1].top_k_calls == [top_k]
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
 
 
 # -- connection policy and static migration guards ------------------------------

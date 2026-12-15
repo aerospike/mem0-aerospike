@@ -61,6 +61,18 @@ def test_config_defaults_plaintext_anonymous():
     assert cfg.tls is None
     assert cfg.username is None and cfg.password is None
     assert cfg.auth_mode == "internal"
+    assert cfg.collection_name == "mem0"
+
+
+@pytest.mark.parametrize("name", ["", " ", "   ", "\t", "\n"])
+def test_config_empty_collection_name_rejected(name):
+    with pytest.raises(ValidationError, match="collection_name"):
+        AerospikeConfig(collection_name=name)
+
+
+@pytest.mark.parametrize("name", ["my_set", "a b"])
+def test_config_valid_collection_name_accepted(name):
+    assert AerospikeConfig(collection_name=name).collection_name == name
 
 
 @pytest.mark.parametrize("kwargs", [{"username": "u"}, {"password": "p"}])
