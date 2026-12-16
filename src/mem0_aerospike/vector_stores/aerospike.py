@@ -1,28 +1,27 @@
 import json
 import logging
-from datetime import datetime, timezone
 
 try:
-    from aerospike_async import BatchWritePolicy, Expiration, ExpOperation, Operation
     from aerospike_sdk import (
         Behavior,
+        BinDataType,
         DataSet,
         Exp,
         Filter,
         Host,
         Order,
-        OrderByType,
         ResultCode,
         Vector,
+        VectorDistanceMetric,
     )
     from aerospike_sdk.exceptions import AerospikeError
-    from aerospike_sdk.policy.behavior_settings import Mode, OpKind, OpShape
-    from aerospike_sdk.policy.policy_mapper import to_batch_policy
+    from aerospike_sdk.policy import Settings
     from aerospike_sdk.sync import ClusterDefinition
 except ImportError as e:
     raise ImportError(
-        "Aerospike vector store support requires the preview 'aerospike-sdk' package. "
-        "Install it with: pip install 'aerospike-sdk'."
+        "Aerospike vector store support requires the public 'aerospike-sdk' release "
+        "containing the staged vector API. Install a compatible released version with: "
+        "pip install 'aerospike-sdk>=1.1.0,<2.0.0'."
     ) from e
 
 from mem0.vector_stores.base import VectorStoreBase
@@ -31,27 +30,27 @@ from mem0_aerospike.configs.vector_stores.aerospike import AerospikeConfig, TlsS
 from mem0_aerospike.filters import (
     CORE_STRING_FIELDS,
     EMBEDDING_BIN,
+    FIXED_NON_EMBEDDING_PAYLOAD_BINS,
     METADATA_BIN,
     SCOPE_FIELDS,
     TIMESTAMP_FIELDS,
+    _epoch_ms_to_iso,
+    _iso_to_epoch_ms,
     compile_filters,
 )
 from mem0_aerospike.models import MemoryResult
 
 logger = logging.getLogger(__name__)
 
-
-def _iso_to_epoch_ms(value: str) -> int:
-    dt = datetime.fromisoformat(value)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return int(dt.timestamp() * 1000)
+MAX_TOP_K = 1000
 
 
-def _epoch_ms_to_iso(ms: int) -> str:
-    seconds, millis = divmod(int(ms), 1000)
-    dt = datetime.fromtimestamp(seconds, tz=timezone.utc).replace(microsecond=millis * 1000)
-    return dt.isoformat(timespec="milliseconds")
+def _check_scope_value(field: str, value):
+    """Reject scope equality values the string secondary index cannot serve."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"scope filter '{field}' must be a string to use the secondary index; got {type(value).__name__}"
+        )
 
 
 class AerospikeDB(VectorStoreBase):
@@ -98,6 +97,11 @@ class AerospikeDB(VectorStoreBase):
             order_list_results: Order ``list()`` results by ``created_at_ms``
                 descending and register a ``created_at_ms`` secondary index in
                 ``create_col()``. Off by default, keeping unordered results.
+
+        Raises:
+            RuntimeError: If the connected cluster does not support vector bins
+                and Top-K queries (every node must run Aerospike Server 8.2.1
+                or newer).
         """
         # Validate through AerospikeConfig so the direct-construction path gets
         # the same pairing/empty-string/certificate-mode guarantees as the
@@ -141,40 +145,41 @@ class AerospikeDB(VectorStoreBase):
         logger.debug("Connecting to Aerospike seeds %s", seed_entries)
         definition = ClusterDefinition(hosts=host_objs)
         if self.tls is not None:
-            builder = definition.with_tls_config_of()
-            if self.tls.ca_file is not None:
-                builder.ca_file(self.tls.ca_file)
-            if self.tls.tls_name is not None:
-                builder.tls_name(self.tls.tls_name)
-            if self.tls.client_cert_file is not None:
-                builder.client_cert_file(self.tls.client_cert_file)
-                builder.client_key_file(self.tls.client_key_file)
-            if self.tls.protocols is not None:
-                builder.protocols(*self.tls.protocols)
-            if self.tls.ciphers is not None:
-                builder.ciphers(*self.tls.ciphers)
-            builder.done()
+            definition.with_tls_config(
+                tls_name=self.tls.tls_name,
+                ca_file=self.tls.ca_file,
+                client_cert_file=self.tls.client_cert_file,
+                client_key_file=self.tls.client_key_file,
+                protocols=self.tls.protocols,
+                ciphers=self.tls.ciphers,
+            )
         if auth_mode == "certificate":
             definition.with_certificate_credentials()
         elif username is not None:
             definition.with_native_credentials(username, password)
         self._cluster = definition.connect()
+        missing = [
+            label
+            for label, supported in (
+                ("vector bins", self._cluster.supports_vector()),
+                ("Top-K queries", self._cluster.supports_query_top_k()),
+            )
+            if not supported
+        ]
+        if missing:
+            self.close()
+            raise RuntimeError(
+                f"Aerospike cluster does not support {' and '.join(missing)}; "
+                "every node must run Aerospike Server 8.2.1 or newer"
+            )
         logger.info("Connected to Aerospike namespace=%s set=%s", namespace, collection_name)
         # sendKey = true so memory_id can be recovered from secondary-index and
         # Top-K query results, which otherwise return only digests.
-        behavior = Behavior.DEFAULT.derive_with_changes(f"mem0-aerospike-{collection_name}", send_key=True)
+        behavior = Behavior.DEFAULT.derive_with_changes(
+            f"mem0-aerospike-{collection_name}",
+            writes=Settings(send_key=True),
+        )
         self.session = self._cluster.create_session(behavior)
-
-        batch_write_settings = behavior.get_settings(OpKind.WRITE_RETRYABLE, OpShape.BATCH, Mode.AP)
-        self._batch_policy = to_batch_policy(batch_write_settings)
-        self._batch_write_policy = BatchWritePolicy()
-        self._batch_write_policy.send_key = batch_write_settings.send_key
-        self._batch_write_policy.commit_level = batch_write_settings.commit_level
-        self._batch_write_policy.durable_delete = batch_write_settings.durable_delete
-        # Chained batch writes cannot carry send_key on this SDK branch, so
-        # insert() stays on batch_write_blocking; expiration is set directly
-        # on the write policy to keep the never-expire write contract.
-        self._batch_write_policy.expiration = Expiration.NEVER_EXPIRE
 
         self.create_col()
 
@@ -214,12 +219,12 @@ class AerospikeDB(VectorStoreBase):
             index_name = f"{collection_name}_{field}_idx"
             if index_name in existing:
                 continue
-            task = self.session.index(dataset=dataset).on_bin(field).named(index_name).string().create()
+            task = self.session.index(dataset).on_bin(field).named(index_name).string().create()
             task.wait_till_complete_blocking()
         if self.order_list_results:
             index_name = f"{collection_name}_created_at_ms_idx"
             if index_name not in existing:
-                task = self.session.index(dataset=dataset).on_bin("created_at_ms").named(index_name).numeric().create()
+                task = self.session.index(dataset).on_bin("created_at_ms").named(index_name).integer().create()
                 task.wait_till_complete_blocking()
 
     def list_cols(self):
@@ -227,7 +232,14 @@ class AerospikeDB(VectorStoreBase):
         return [s.name for s in self.session.info().sets(self.namespace)]
 
     def delete_col(self):
-        """Truncate the collection's set and wait for the truncate task to finish."""
+        """Truncate the collection's set and wait for the truncate task to finish.
+
+        Raises:
+            ValueError: If the collection's set name is empty; Aerospike
+                treats an empty set name as "no set".
+        """
+        if not (self.dataset.set_name or "").strip():
+            raise ValueError("refusing to truncate: collection set name is empty")
         task = self.session.truncate(self.dataset)
         if task is not None:
             task.wait_till_complete_blocking()
@@ -274,6 +286,20 @@ class AerospikeDB(VectorStoreBase):
         payload.update(metadata)
         return payload
 
+    def _check_vector_dims(self, vector):
+        if len(vector) != self.embedding_model_dims:
+            raise ValueError(
+                f"vector has {len(vector)} dimensions; expected {self.embedding_model_dims} (embedding_model_dims)"
+            )
+
+    def _clamp_top_k(self, top_k: int) -> int:
+        if top_k > MAX_TOP_K:
+            logger.warning(
+                "top_k=%d exceeds the Aerospike maximum of %d; clamping to %d", top_k, MAX_TOP_K, MAX_TOP_K
+            )
+            return MAX_TOP_K
+        return top_k
+
     def _check_size(self, payload: dict, vector=None):
         size = len(json.dumps(payload or {}, default=str).encode("utf-8"))
         if vector is not None:
@@ -284,7 +310,7 @@ class AerospikeDB(VectorStoreBase):
     # -- Insert, get, update, delete --------------------------------------------
 
     def insert(self, vectors, payloads=None, ids=None):
-        """Batch-write vectors and payloads under the given ids (upsert semantics).
+        """Batch-write vectors and payloads under the given ids using full-record replacement.
 
         Raises ValueError if ids is None or lengths mismatch, AerospikeError if
         any record in the batch fails.
@@ -296,22 +322,31 @@ class AerospikeDB(VectorStoreBase):
             raise ValueError(f"payloads length ({len(payloads)}) must match vectors length ({len(vectors)})")
         if len(ids) != len(vectors):
             raise ValueError(f"ids length ({len(ids)}) must match vectors length ({len(vectors)})")
-        keys, bins_list = [], []
+
+        chain = None
         for vector, payload, vector_id in zip(vectors, payloads, ids):
+            self._check_vector_dims(vector)
             self._check_size(payload, vector)
-            keys.append(self.dataset.id(vector_id))
-            bins_list.append(self._payload_to_bins(payload, vector))
-        results = self.session.client.underlying_client.batch_write_blocking(
-            keys, bins_list, batch_policy=self._batch_policy, write_policy=self._batch_write_policy
-        )
-        failures = [r for r in results if r.result_code != ResultCode.OK]
+            key = self.dataset.id(vector_id)
+            bins = self._payload_to_bins(payload, vector)
+            if chain is None:
+                chain = self.session.replace(key)
+            else:
+                chain = chain.replace(key)
+            chain.put(bins).never_expire()
+
+        if chain is None:
+            return
+        results = list(chain.execute())
+        failures = [row for row in results if not row.is_ok]
         if failures:
             first = failures[0]
+            key_value = getattr(first.key, "value", first.key)
+            detail = first.server_message or first.exception or first.result_code
             raise AerospikeError(
-                f"batch insert failed for {len(failures)}/{len(results)} keys "
-                f"(first: {first.key.value!r}: {first.server_message or first.result_code})",
+                f"batch insert failed for {len(failures)}/{len(results)} keys (first: {key_value!r}: {detail})",
                 result_code=first.result_code,
-                in_doubt=first.in_doubt,
+                in_doubt=any(row.in_doubt for row in failures),
             )
 
     def get(self, vector_id):
@@ -331,24 +366,40 @@ class AerospikeDB(VectorStoreBase):
         self.session.delete(key).execute()
 
     def update(self, vector_id, vector=None, payload=None):
-        """Replace the full payload (and optionally the vector) for an existing id."""
-        self._check_size(payload or {}, vector)
-        bins = self._payload_to_bins(payload or {}, vector)
+        """Update the vector and, when supplied, replace the full payload for an existing id;
+        raises AerospikeError (KEY_NOT_FOUND_ERROR) if the id has no record."""
+        if vector is None and payload is None:
+            return
+
         key = self.dataset.id(vector_id)
-        self.session.upsert(key).put(bins).never_expire().execute()
+        if vector is not None:
+            self._check_vector_dims(vector)
+        if payload is None:
+            self._check_size({}, vector)
+            write = self.session.update(key).put({EMBEDDING_BIN: Vector(vector)})
+        else:
+            self._check_size(payload, vector)
+            bins = self._payload_to_bins(payload, vector)
+            write = self.session.update(key).put(bins)
+            for bin_name in FIXED_NON_EMBEDDING_PAYLOAD_BINS:
+                if bin_name not in bins:
+                    write.remove_bin(bin_name)
+        write.never_expire().execute()
 
     # -- Filtered access: shared scoping guard ----------------------------------
 
     def _resolve_scope(self, filters):
         """Return the scope field and value for the secondary-index Filter.
 
-        Returns a tuple ``(scope_field, scope_value)``. ``scope_value`` is ``None``
-        when a scope field is present but cannot be expressed as a single
-        equality predicate (e.g. ``{"ne": "alice"}``). ``scope_field`` and
-        ``scope_value`` are both ``None`` when no scope field is present.
+        Returns a tuple ``(scope_field, scope_value)`` for the first
+        user_id/agent_id/run_id equality predicate (a literal or ``{"eq": ...}``).
+        Both are ``None`` when ``filters`` is empty, or when it has no such
+        predicate and ``allow_scans_with_where`` is set (full-scan fallback).
 
-        Raises when `filters` is non-empty but contains none of
-        user_id/agent_id/run_id and `allow_scans_with_where` is not set.
+        Raises ``ValueError`` when `filters` is non-empty but contains no
+        index-usable equality predicate on user_id/agent_id/run_id (e.g. only
+        ``{"user_id": {"ne": "alice"}}``) and `allow_scans_with_where` is not
+        set, or when the scope value is not a string.
         """
         if not filters:
             return None, None
@@ -357,15 +408,15 @@ class AerospikeDB(VectorStoreBase):
                 continue
             value = filters[field]
             if not isinstance(value, dict):
+                _check_scope_value(field, value)
                 return field, value
             if "eq" in value:
+                _check_scope_value(field, value["eq"])
                 return field, value["eq"]
-        if any(field in filters for field in SCOPE_FIELDS):
-            return None, None
         if not self.allow_scans_with_where:
             raise ValueError(
-                "Filtered queries must include at least one of user_id, agent_id, or run_id as a "
-                "scoping predicate, or set allow_scans_with_where=True to allow a full scan."
+                "Filtered queries must include at least one of user_id, agent_id, or run_id as an "
+                "equality scoping predicate, or set allow_scans_with_where=True to allow a full scan."
             )
         return None, None
 
@@ -383,7 +434,10 @@ class AerospikeDB(VectorStoreBase):
 
         When ``order_list_results`` is enabled and ``top_k`` is provided,
         results are ordered by ``created_at_ms`` descending; otherwise
-        ordering is unspecified and ``top_k`` is an unordered limit.
+        ordering is unspecified and ``top_k`` is an unordered limit. In
+        ordered mode ``top_k`` is capped at 1000 (the SDK maximum) with a
+        warning logged when clamped, so only the newest 1000 rows are
+        returned.
         """
         scope_field, scope_value = self._resolve_scope(filters)
         query = self.session.query(self.dataset)
@@ -395,7 +449,7 @@ class AerospikeDB(VectorStoreBase):
 
         query = query.bins(self._read_bin_names())
         if self.order_list_results and top_k:
-            query = query.order_by("created_at_ms", OrderByType.INTEGER, Order.DESC).top_k(top_k)
+            query = query.order_by("created_at_ms", BinDataType.INTEGER, Order.DESC).top_k(self._clamp_top_k(top_k))
         elif top_k:
             query = query.limit(top_k)
 
@@ -415,8 +469,11 @@ class AerospikeDB(VectorStoreBase):
         ``query`` is ignored; the search uses ``vectors`` and the Aerospike
         vector bin directly, matching the mem0 ``VectorStoreBase`` seam.
         Returns MemoryResults ordered by descending score, with ``score``
-        populated. Same scoping rules as ``list()``.
+        populated. Same scoping rules as ``list()``. ``top_k`` is capped at
+        1000 (the SDK maximum), with a warning logged when clamped.
         """
+        self._check_vector_dims(vectors)
+        top_k = self._clamp_top_k(top_k)
         scope_field, scope_value = self._resolve_scope(filters)
         qbuilder = self.session.query(self.dataset)
         if scope_field is not None and scope_value is not None:
@@ -425,10 +482,15 @@ class AerospikeDB(VectorStoreBase):
         if remaining_expr is not None:
             qbuilder = qbuilder.where(remaining_expr)
 
-        score_expr = Exp.cosine_similarity(Vector(vectors), Exp.vector_bin(EMBEDDING_BIN))
-        ops = [Operation.get_bin(name) for name in self._read_bin_names()]
-        ops.append(ExpOperation.read("score", score_expr))
-        qbuilder = qbuilder.with_op_projection(*ops).order_by("score", OrderByType.DOUBLE, Order.DESC).top_k(top_k)
+        score_expr = Exp.vector_distance(
+            VectorDistanceMetric.COSINE_SIMILARITY,
+            Vector(vectors),
+            Exp.vector_bin(EMBEDDING_BIN),
+        )
+        qbuilder = qbuilder.bin("score").select_from(score_expr)
+        for bin_name in self._read_bin_names():
+            qbuilder = qbuilder.bin(bin_name).get()
+        qbuilder = qbuilder.order_by("score", BinDataType.DOUBLE, Order.DESC).top_k(top_k)
 
         results = []
         for row in qbuilder.execute():

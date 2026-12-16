@@ -1,13 +1,14 @@
 """Integration tests for the Aerospike vector store provider.
 
 Tests exercise the public ``VectorStoreBase`` seam implemented by ``AerospikeDB``.
-A running Aerospike Server 8.1.3+ instance is required (default localhost:3000).
+A running Aerospike Server 8.2.1+ instance is required (default localhost:3000).
 """
 
 import os
 import time
 import warnings
 from datetime import datetime, timezone
+from uuid import uuid4
 
 import pytest
 
@@ -16,6 +17,7 @@ aerospike_sdk = pytest.importorskip("aerospike_sdk")
 pytestmark = pytest.mark.integration
 
 from aerospike_sdk import Behavior, DataSet  # noqa: E402
+from aerospike_sdk.exceptions import AerospikeError  # noqa: E402
 from aerospike_sdk.sync import ClusterDefinition  # noqa: E402
 
 import mem0_aerospike  # noqa: F401,E402  -- registers the provider
@@ -140,10 +142,12 @@ def test_resolve_scope_treats_eq_operator_as_scoped(db):
     assert db._resolve_scope({"run_id": {"eq": "session"}}) == ("run_id", "session")
 
 
-def test_resolve_scope_non_eq_operator_is_not_indexable(db):
-    """A non-equality operator on a scope field counts as scoped (no scan guard
-    error) but does not produce an indexable equality value."""
-    assert db._resolve_scope({"user_id": {"ne": "alice"}}) == (None, None)
+def test_resolve_scope_non_eq_operator_is_not_indexable(db, db_allowing_scans):
+    """A non-equality operator on a scope field cannot use the secondary index.
+    It is rejected unless the deployment opts into scan-backed queries."""
+    with pytest.raises(ValueError, match="scoping predicate"):
+        db._resolve_scope({"user_id": {"ne": "alice"}})
+    assert db_allowing_scans._resolve_scope({"user_id": {"ne": "alice"}}) == (None, None)
 
 
 def test_create_col_makes_collection_visible(db):
@@ -206,13 +210,14 @@ def test_reset_empties_the_set_and_leaves_it_usable(db):
 
 def test_col_info_reports_total_record_count(db):
     """2.5 RED: col_info returns the cluster-wide record count."""
+    before = db.col_info()["count"]
     vectors = [_sample_vector(i) for i in range(3)]
     payloads = [_payload(f"info_user_{i}") for i in range(3)]
-    ids = [f"info-{i}" for i in range(3)]
+    ids = [f"info-{uuid4().hex}-{i}" for i in range(3)]
     db.insert(vectors=vectors, payloads=payloads, ids=ids)
 
     info = db.col_info()
-    assert info["count"] == 3
+    assert info["count"] == before + 3
 
 
 # 3. Insert, get, delete
@@ -249,7 +254,35 @@ def test_insert_multiple_records(db):
         assert result.payload == payloads[idx]
 
 
-def test_insert_upserts_existing_id(db):
+def test_inserted_records_never_expire(db):
+    memory_id = f"ttl-{uuid4().hex}"
+    db.insert(
+        vectors=[_sample_vector()],
+        payloads=[_payload("ttl_user")],
+        ids=[memory_id],
+    )
+
+    record = db.session.get(db.dataset.id(memory_id))
+    assert record.ttl is None
+
+
+def test_batch_insert_surfaces_row_level_failure_live(db):
+    small_payload = _payload("batch_failure_user", data="small")
+    large_payload = _payload("batch_failure_user", data="x" * 1_200_000)
+    original_max = db.max_record_bytes
+    db.max_record_bytes = 3_000_000
+    try:
+        with pytest.raises(AerospikeError, match="batch insert failed"):
+            db.insert(
+                vectors=[_sample_vector(), _sample_vector(2.0)],
+                payloads=[small_payload, large_payload],
+                ids=[f"batch-small-{uuid4().hex}", f"batch-large-{uuid4().hex}"],
+            )
+    finally:
+        db.max_record_bytes = original_max
+
+
+def test_insert_replaces_existing_id(db):
     """3.5 RED: inserting the same id twice replaces the record rather than raising."""
     vector = _sample_vector()
     original_payload = _payload("upsert_user", data="original")
@@ -261,6 +294,21 @@ def test_insert_upserts_existing_id(db):
     result = db.get("upsert-id")
     assert result is not None
     assert result.payload == new_payload
+
+
+def test_duplicate_insert_removes_stale_optional_fields(db):
+    """Duplicate insert is full replacement: omitted optional fixed bins do not survive."""
+    vector = _sample_vector()
+    original_payload = _payload("replace_scope_user", data="original", agent_id="old-agent")
+    new_payload = _payload("replace_scope_user", data="replaced")
+
+    db.insert(vectors=[vector], payloads=[original_payload], ids=["replace-scope-id"])
+    db.insert(vectors=[vector], payloads=[new_payload], ids=["replace-scope-id"])
+
+    result = db.get("replace-scope-id")
+    assert result is not None
+    assert result.payload == new_payload
+    assert "agent_id" not in result.payload
 
 
 def test_delete_removes_record(db):
@@ -318,7 +366,7 @@ def test_insert_rejects_mismatched_payloads_length(db):
 
 def test_update_replaces_full_payload(db):
     """4.1 RED: update replaces the full payload, including metadata map."""
-    original = _payload("update_user", data="before", old_meta="keep me")
+    original = _payload("update_user", data="before", old_meta="keep me", agent_id="old-agent")
     db.insert(vectors=[_sample_vector()], payloads=[original], ids=["update-full-id"])
 
     new_vector = _sample_vector(2.0)
@@ -328,6 +376,37 @@ def test_update_replaces_full_payload(db):
     result = db.get("update-full-id")
     assert result.payload == new_payload
     assert "old_meta" not in result.payload
+    assert "agent_id" not in result.payload
+
+
+def test_vector_only_update_preserves_payload_identity_fields(db):
+    original = _payload("vector_only_user", data="before", agent_id="agent-1", category="keep")
+    db.insert(vectors=[_sample_vector()], payloads=[original], ids=["vector-only-update-id"])
+
+    db.update("vector-only-update-id", vector=_sample_vector(2.0), payload=None)
+
+    result = db.get("vector-only-update-id")
+    assert result.payload == original
+
+
+def test_update_with_explicit_empty_payload_clears_payload_bins(db):
+    original = _payload("empty_payload_user", data="before", agent_id="agent-1", category="remove")
+    db.insert(vectors=[_sample_vector()], payloads=[original], ids=["empty-payload-update-id"])
+
+    db.update("empty-payload-update-id", vector=_sample_vector(2.0), payload={})
+
+    result = db.get("empty-payload-update-id")
+    assert result.payload == {}
+
+
+def test_update_without_vector_or_payload_leaves_record_unchanged(db):
+    original = _payload("noop_update_user", data="before", agent_id="agent-1", category="keep")
+    db.insert(vectors=[_sample_vector()], payloads=[original], ids=["noop-update-id"])
+
+    db.update("noop-update-id", vector=None, payload=None)
+
+    result = db.get("noop-update-id")
+    assert result.payload == original
 
 
 def test_update_without_vector_preserves_embedding(db):
@@ -346,6 +425,20 @@ def test_update_without_vector_preserves_embedding(db):
     )
     assert len(results) == 1
     assert results[0].id == "preserve-id"
+
+
+def test_update_missing_id_raises_key_not_found_and_creates_nothing(db):
+    """update() on a missing id raises KEY_NOT_FOUND_ERROR and creates no record."""
+    cases = [
+        ("missing-vector-id", _sample_vector(), None),
+        ("missing-payload-id", None, _payload("missing_user")),
+        ("missing-both-id", _sample_vector(), _payload("missing_user")),
+    ]
+    for vector_id, vector, payload in cases:
+        with pytest.raises(AerospikeError) as excinfo:
+            db.update(vector_id, vector=vector, payload=payload)
+        assert excinfo.value.result_code == aerospike_sdk.ResultCode.KEY_NOT_FOUND_ERROR
+        assert db.get(vector_id) is None
 
 
 # 5. Size and record limits
@@ -453,6 +546,37 @@ def test_list_filters_by_run_id_only(db):
     assert len(memories) == 1
     assert memories[0].payload["run_id"] == run_id
     assert memories[0].id == "run-match"
+
+
+def test_list_filters_by_created_at_comparison(db):
+    """Timestamp filter values are converted to epoch ms before reaching the server."""
+    db.insert(
+        vectors=[_sample_vector(i) for i in range(2)],
+        payloads=[
+            _payload("ts_user", created_at=_iso(datetime(2023, 1, 1))),
+            _payload("ts_user", created_at=_iso(datetime(2024, 6, 1))),
+        ],
+        ids=["ts-old", "ts-new"],
+    )
+
+    results = db.list(
+        filters={"user_id": "ts_user", "created_at": {"gt": "2023-06-01T00:00:00+00:00"}}, top_k=10
+    )
+    assert [m.id for m in results[0]] == ["ts-new"]
+
+
+def test_list_filters_by_created_at_equality(db):
+    ts = _iso(datetime(2023, 1, 1, 0, 0, 0))
+    db.insert(vectors=[_sample_vector()], payloads=[_payload("ts_eq_user", created_at=ts)], ids=["ts-eq"])
+
+    results = db.list(filters={"user_id": "ts_eq_user", "created_at": ts}, top_k=10)
+    assert [m.id for m in results[0]] == ["ts-eq"]
+
+
+def test_list_rejects_non_string_scope_value(db):
+    """Non-string scope values fail fast instead of an index retry storm."""
+    with pytest.raises(ValueError, match="must be a string"):
+        db.list(filters={"user_id": 5})
 
 
 def test_list_unscoped_filter_rejects_scan_by_default(db):

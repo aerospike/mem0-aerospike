@@ -16,7 +16,7 @@ from mem0_aerospike.vector_stores.aerospike import AerospikeDB
 
 def test_tls_settings_minimal_is_valid():
     tls = TlsSettings()
-    assert tls.ca_file is None  # system trust store; presence still means TLS
+    assert tls.ca_file is None  # compiled public roots; presence still means TLS
 
 
 def test_tls_settings_full_is_valid():
@@ -61,6 +61,18 @@ def test_config_defaults_plaintext_anonymous():
     assert cfg.tls is None
     assert cfg.username is None and cfg.password is None
     assert cfg.auth_mode == "internal"
+    assert cfg.collection_name == "mem0"
+
+
+@pytest.mark.parametrize("name", ["", " ", "   ", "\t", "\n"])
+def test_config_empty_collection_name_rejected(name):
+    with pytest.raises(ValidationError, match="collection_name"):
+        AerospikeConfig(collection_name=name)
+
+
+@pytest.mark.parametrize("name", ["my_set", "a b"])
+def test_config_valid_collection_name_accepted(name):
+    assert AerospikeConfig(collection_name=name).collection_name == name
 
 
 @pytest.mark.parametrize("kwargs", [{"username": "u"}, {"password": "p"}])
@@ -140,8 +152,6 @@ def test_config_valid_full_tls_auth():
 def _make_db(mocker, **kwargs):
     """Construct AerospikeDB with ClusterDefinition mocked; return (instance, definition)."""
     definition = MagicMock()
-    builder = MagicMock()
-    definition.with_tls_config_of.return_value = builder
     cluster = MagicMock()
     definition.connect.return_value = cluster
     CD = mocker.patch(
@@ -155,17 +165,17 @@ def _make_db(mocker, **kwargs):
         embedding_model_dims=4,
         **kwargs,
     )
-    return instance, CD, definition, builder
+    return instance, CD, definition
 
 
 def test_plaintext_connect_builds_hosts_no_tls(mocker):
-    _, CD, definition, _ = _make_db(mocker, host="localhost", port=3000)
+    _, CD, definition = _make_db(mocker, host="localhost", port=3000)
     (host_obj,) = CD.call_args.kwargs["hosts"]
     assert (host_obj.name, host_obj.port, host_obj.tls_name) == ("localhost", 3000, None)
-    assert not any(c[0] == "with_tls_config_of" for c in definition.mock_calls)
+    definition.with_tls_config.assert_not_called()
 
 
-def test_tls_wiring_maps_settings_through_builder(mocker):
+def test_tls_wiring_maps_settings_through_keyword_config(mocker):
     tls = TlsSettings(
         ca_file="/ca.pem",
         tls_name="g",
@@ -174,24 +184,32 @@ def test_tls_wiring_maps_settings_through_builder(mocker):
         protocols=["TLSv1.3"],
         ciphers=["TLS13_AES_256_GCM_SHA384"],
     )
-    _, _, definition, builder = _make_db(mocker, tls=tls)
-    builder.ca_file.assert_called_once_with("/ca.pem")
-    builder.tls_name.assert_called_once_with("g")
-    builder.client_cert_file.assert_called_once_with("/c.pem")
-    builder.client_key_file.assert_called_once_with("/k.pem")
-    builder.protocols.assert_called_once_with("TLSv1.3")
-    builder.ciphers.assert_called_once_with("TLS13_AES_256_GCM_SHA384")
-    builder.done.assert_called_once_with()
+    _, _, definition = _make_db(mocker, tls=tls)
+    definition.with_tls_config.assert_called_once_with(
+        tls_name="g",
+        ca_file="/ca.pem",
+        client_cert_file="/c.pem",
+        client_key_file="/k.pem",
+        protocols=["TLSv1.3"],
+        ciphers=["TLS13_AES_256_GCM_SHA384"],
+    )
 
 
 def test_tls_dict_form_is_normalized(mocker):
-    _, _, _, builder = _make_db(mocker, tls={"ca_file": "/ca.pem"})
-    builder.ca_file.assert_called_once_with("/ca.pem")
+    _, _, definition = _make_db(mocker, tls={"ca_file": "/ca.pem"})
+    assert definition.with_tls_config.call_args.kwargs["ca_file"] == "/ca.pem"
+
+
+def test_tls_without_ca_file_uses_compiled_public_roots_contract(mocker):
+    _, _, definition = _make_db(mocker, tls={"tls_name": "cluster-tls"})
+    kwargs = definition.with_tls_config.call_args.kwargs
+    assert kwargs["ca_file"] is None
+    assert kwargs["tls_name"] == "cluster-tls"
 
 
 def test_seed_tls_name_overrides_global_and_unnamed_inherits(mocker):
     tls = TlsSettings(tls_name="global")
-    _, CD, _, _ = _make_db(
+    _, CD, _ = _make_db(
         mocker,
         hosts=[("db1", 4433, "node1"), ("db2", 4433)],
         tls=tls,
@@ -253,19 +271,19 @@ def test_direct_construction_enforces_config_validation(mocker, overrides):
 
 
 def test_internal_auth_calls_native_credentials(mocker):
-    _, _, definition, _ = _make_db(mocker, username="u", password="p")
+    _, _, definition = _make_db(mocker, username="u", password="p")
     definition.with_native_credentials.assert_called_once_with("u", "p")
 
 
 def test_certificate_auth_calls_certificate_credentials(mocker):
     tls = TlsSettings(client_cert_file="/c.pem", client_key_file="/k.pem", tls_name="t")
-    _, _, definition, _ = _make_db(mocker, tls=tls, auth_mode="certificate")
+    _, _, definition = _make_db(mocker, tls=tls, auth_mode="certificate")
     definition.with_certificate_credentials.assert_called_once_with()
     assert not any(c[0] == "with_native_credentials" for c in definition.mock_calls)
 
 
 def test_anonymous_default_calls_no_credentials(mocker):
-    _, _, definition, _ = _make_db(mocker)
+    _, _, definition = _make_db(mocker)
     assert not any(c[0] in ("with_native_credentials", "with_certificate_credentials") for c in definition.mock_calls)
 
 
@@ -293,8 +311,6 @@ def test_create_memory_config_carries_tls_and_seed_names():
 
     store_module = sys.modules["mem0.vector_stores.aerospike"]
     fake_def = MagicMock()
-    builder = MagicMock()
-    fake_def.with_tls_config_of.return_value = builder
     with (
         patch.object(store_module, "ClusterDefinition", return_value=fake_def) as CD,
         patch.object(store_module.AerospikeDB, "create_col"),
@@ -305,8 +321,8 @@ def test_create_memory_config_carries_tls_and_seed_names():
             ("db1", 4433, "node1-tls"),
             ("db2", 4433, "cluster-tls"),
         ]
-        builder.ca_file.assert_called_once_with("/ca.pem")
-        builder.tls_name.assert_called_once_with("cluster-tls")
+        assert fake_def.with_tls_config.call_args.kwargs["ca_file"] == "/ca.pem"
+        assert fake_def.with_tls_config.call_args.kwargs["tls_name"] == "cluster-tls"
         fake_def.with_native_credentials.assert_called_once_with("u", "p")
 
 

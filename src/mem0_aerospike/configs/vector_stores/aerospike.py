@@ -1,22 +1,22 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class TlsSettings(BaseModel):
     """Optional TLS settings for the Aerospike connection.
 
     Presence of this model enables TLS. `ca_file` may be omitted to verify
-    the server certificate against the system trust store. The SDK's TLS
-    builder does not support `for_login_only` on this build (it raises
-    `NotImplementedError`), so it is intentionally absent.
+    the server certificate against public CA roots compiled into the SDK
+    client. `for_login_only` is intentionally absent: this provider exposes
+    TLS as all-or-nothing rather than login-only encryption.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     ca_file: str | None = Field(
         None,
-        description="CA certificate PEM file; omit to verify against the system trust store",
+        description="CA certificate PEM file; omit to verify against public CA roots compiled into the SDK client",
     )
     tls_name: str | None = Field(
         None,
@@ -106,6 +106,20 @@ class AerospikeConfig(BaseModel):
             "secondary index in create_col() (opt-in; default keeps unordered results)"
         ),
     )
+
+    @field_validator("collection_name")
+    @classmethod
+    def _validate_collection_name(cls, value):
+        if not value.strip():
+            raise ValueError("collection_name must not be empty or whitespace-only")
+        return value
+
+    @field_validator("namespace")
+    @classmethod
+    def _validate_namespace(cls, value):
+        if not value.strip():
+            raise ValueError("namespace must not be empty or whitespace-only")
+        return value
 
     @model_validator(mode="after")
     def _validate_tls_and_auth(self):
