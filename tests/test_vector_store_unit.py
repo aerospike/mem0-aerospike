@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from aerospike_sdk import BinDataType, Order, ResultCode, Vector, VectorDistanceMetric
+from aerospike_sdk import BinDataType, DataSet, Order, ResultCode, Vector, VectorDistanceMetric
 from aerospike_sdk.exceptions import AerospikeError
 from aerospike_sdk.policy.behavior_settings import Mode, OpKind, OpShape
 from pydantic import ValidationError
@@ -406,6 +406,22 @@ def test_delete_col_waits_for_task(db):
 def test_delete_col_tolerates_none_task(db):
     db.session.truncate.return_value = None
     db.delete_col()
+
+
+@pytest.mark.parametrize("set_name", ["", "   "])
+def test_delete_col_rejects_empty_set_name(db, set_name):
+    db.dataset = DataSet.of(db.namespace, set_name)
+    with pytest.raises(ValueError, match="empty"):
+        db.delete_col()
+    db.session.truncate.assert_not_called()
+
+
+@pytest.mark.parametrize("set_name", ["", "   "])
+def test_reset_rejects_empty_set_name(db, set_name):
+    db.dataset = DataSet.of(db.namespace, set_name)
+    with pytest.raises(ValueError, match="empty"):
+        db.reset()
+    db.session.truncate.assert_not_called()
 
 
 def test_col_info_reports_count(db):

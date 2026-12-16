@@ -232,7 +232,14 @@ class AerospikeDB(VectorStoreBase):
         return [s.name for s in self.session.info().sets(self.namespace)]
 
     def delete_col(self):
-        """Truncate the collection's set and wait for the truncate task to finish."""
+        """Truncate the collection's set and wait for the truncate task to finish.
+
+        Raises:
+            ValueError: If the collection's set name is empty; Aerospike
+                treats an empty set name as "no set".
+        """
+        if not (self.dataset.set_name or "").strip():
+            raise ValueError("refusing to truncate: collection set name is empty")
         task = self.session.truncate(self.dataset)
         if task is not None:
             task.wait_till_complete_blocking()

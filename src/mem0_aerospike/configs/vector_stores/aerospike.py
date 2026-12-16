@@ -114,6 +114,13 @@ class AerospikeConfig(BaseModel):
             raise ValueError("collection_name must not be empty or whitespace-only")
         return value
 
+    @field_validator("namespace")
+    @classmethod
+    def _validate_namespace(cls, value):
+        if not value.strip():
+            raise ValueError("namespace must not be empty or whitespace-only")
+        return value
+
     @model_validator(mode="after")
     def _validate_tls_and_auth(self):
         if (self.username is None) != (self.password is None):
